@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Medium Summarizer PRO (Stylowy panel + PL translation)
 // @namespace    https://openai.com/
-// @version      4.3.0
+// @version      4.3.1
 // @description  Summarize articles on any site; compact icon panel expands on hover. Polish translation, token/cost tracking, Dropbox upload.
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -235,13 +235,22 @@
       throw lastError;
     }
 
+    function buildSummaryFooter(url) {
+      return url ? `\n\n---\n🔗 Oryginalny artykuł: ${url}` : "";
+    }
+
+    function buildFullSummaryMarkdown(summaryPl, url) {
+      return `${summaryPl || ""}${buildSummaryFooter(url)}`;
+    }
+
     function buildSummaryUploadPayload(state) {
+      const url = state.articleUrl || window.location.href;
       return {
         title: state.articleTitleOriginal || state.articleTitle || "medium-article",
-        url: state.articleUrl || window.location.href,
+        url,
         source: location.hostname,
         createdAt: new Date().toISOString(),
-        markdown: state.summaryPl || "",
+        markdown: buildFullSummaryMarkdown(state.summaryPl, url),
       };
     }
 
@@ -786,13 +795,12 @@
       return box?.querySelector?.("#summaryBoxInner") ?? null;
     }
 
-    /** Polish markdown only; footer with link is appended here. */
+    /** Polish markdown with original-article link footer. */
     function updateSummaryBodyDisplay(box, polishMarkdown) {
       const inner = getSummaryBoxInner(box);
       if (!inner) return;
       const state = box._summarizerState;
       const url = state?.articleUrl ?? "";
-      const footer = url ? `\n\n---\n🔗 Oryginalny artykuł: ${url}` : "";
       let el = inner.querySelector(SUMMARY_BODY_MARKER);
       if (!el) {
         el = document.createElement("div");
@@ -800,7 +808,7 @@
         el.dataset.summarizerPlSummary = "";
         inner.insertBefore(el, inner.firstChild);
       }
-      el.textContent = `${polishMarkdown}${footer}`;
+      el.textContent = buildFullSummaryMarkdown(polishMarkdown, url);
       try {
         el.scrollIntoView({ block: "nearest", behavior: "smooth" });
       } catch (_) {
@@ -825,7 +833,8 @@
           alert("Brak streszczenia do pobrania.");
           return;
         }
-        const blob = new Blob([pl], { type: "text/markdown;charset=utf-8" });
+        const markdown = buildFullSummaryMarkdown(pl, state.articleUrl);
+        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
         const link = document.createElement("a");
         link.href = URL.createObjectURL(blob);
         const date = new Date().toISOString().replaceAll(/[:.]/g, "-");
@@ -1349,17 +1358,6 @@
           `🈯 Translation: input=${usage2.prompt_tokens}, output=${usage2.completion_tokens}, cost=$${cost2.toFixed(6)}`
         );
         console.log(`💰 Total cost ≈ $${totalCost.toFixed(6)}`);
-
-        // 🔔 Powiadomienie
-        if (Notification.permission === "granted") {
-          new Notification("✅ Summary ready (Polish)", {
-            body: `Model: ${model}\nTotal tokens: ${
-              usage1.prompt_tokens + usage1.completion_tokens + usage2.prompt_tokens + usage2.completion_tokens
-            }\nTotal cost: $${totalCost.toFixed(5)}`,
-          });
-        } else {
-          Notification.requestPermission();
-        }
 
         // 📦 Wyświetl tłumaczenie
         const box = ensureSummaryBox();
