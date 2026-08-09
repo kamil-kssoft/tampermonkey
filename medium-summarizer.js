@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Medium Summarizer PRO (Stylowy panel + PL translation)
 // @namespace    https://openai.com/
-// @version      4.3.1
+// @version      4.3.2
 // @description  Summarize articles on any site; compact icon panel expands on hover. Polish translation, token/cost tracking, Dropbox upload.
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -263,12 +263,69 @@
     const MIN_ARTICLE_CHARS = 500;
     const MAX_ARTICLE_CHARS = 240_000;
 
-    // 💰 Ceny (USD / 1K tokenów)
+    // 💰 Ceny (USD / 1K tokenów) — Standard, short context
+    // https://developers.openai.com/api/docs/pricing
     const MODEL_PRICING = {
-      "gpt-4o-mini": { input: 0.00015, output: 0.0006 },
-      "gpt-4o": { input: 0.0025, output: 0.01 },
-      "gpt-3.5-turbo": { input: 0.0005, output: 0.0015 },
+      "gpt-4o-mini": { input: 0.00015, output: 0.0006 }, // $0.15 / $0.60 per 1M
+      "gpt-5-nano": { input: 0.00005, output: 0.0004 }, // $0.05 / $0.40 per 1M
+      "gpt-5.6-luna": { input: 0.0002, output: 0.0012 }, // $0.20 / $1.20 per 1M
     };
+    const MODEL_STORAGE_KEY = "summarizerPro_model_v1";
+
+    function getStoredModel() {
+      const stored = String(GM_getValue(MODEL_STORAGE_KEY, "") || "").trim();
+      return stored in MODEL_PRICING ? stored : Object.keys(MODEL_PRICING)[0];
+    }
+
+    /** GPT-5* reasoning models: no custom temperature; need completion budget for content. */
+    function isReasoningChatModel(model) {
+      return /^gpt-5/i.test(String(model || ""));
+    }
+
+    function buildChatCompletionBody(model, messages) {
+      const body = { model, messages };
+      if (isReasoningChatModel(model)) {
+        // temperature ≠ 1 is rejected; reasoning can consume the whole budget → empty content
+        body.reasoning_effort = String(model).startsWith("gpt-5.6") ? "none" : "minimal";
+        body.max_completion_tokens = 16_384;
+      } else {
+        body.temperature = 0.2;
+      }
+      return body;
+    }
+
+    /**
+     * @returns {Promise<{ content: string, usage: { prompt_tokens: number, completion_tokens: number } }>}
+     */
+    async function callOpenAiChat(apiKey, model, messages, label) {
+      const res = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(buildChatCompletionBody(model, messages)),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = data?.error?.message || res.statusText || "Request failed";
+        throw new Error(`${label}: ${msg}`);
+      }
+      const content = (data?.choices?.[0]?.message?.content || "").trim();
+      if (!content) {
+        const finish = data?.choices?.[0]?.finish_reason;
+        const reasonTokens = data?.usage?.completion_tokens_details?.reasoning_tokens;
+        let hint = "";
+        if (finish === "length") hint = " (limit tokenów)";
+        else if (reasonTokens) hint = ` (reasoning=${reasonTokens} tokenów, brak content)`;
+        else if (finish) hint = ` (finish_reason=${finish})`;
+        throw new Error(`${label}: pusta odpowiedź modelu${hint}`);
+      }
+      return {
+        content,
+        usage: data?.usage || { prompt_tokens: 0, completion_tokens: 0 },
+      };
+    }
 
     // 🎨 Styl panelu — domyślnie ikona, po najechaniu pełny panel
     GM_addStyle(`
@@ -519,6 +576,17 @@
             padding: 14px;
             white-space: pre-wrap;
         }
+        #summaryBoxCost {
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px dashed #cbd5e0;
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+            font-size: 11px;
+            line-height: 1.45;
+            color: #718096;
+            white-space: normal;
+            user-select: none;
+        }
         #summaryBox.summaryBox--collapsed #summaryBoxMain {
             display: none;
         }
@@ -732,6 +800,10 @@
     const btnCustom = panel.querySelector("#summaryButtonCustom");
     const panelCustomPrompt = panel.querySelector("#summaryPanelCustomPrompt");
     const select = panel.querySelector("#modelSelect");
+    select.value = getStoredModel();
+    select.addEventListener("change", () => {
+      GM_setValue(MODEL_STORAGE_KEY, select.value);
+    });
     const actionButtons = [btn, btnV2, btnCustom];
 
     panelCustomPrompt.addEventListener("keydown", (e) => {
@@ -793,6 +865,57 @@
 
     function getSummaryBoxInner(box) {
       return box?.querySelector?.("#summaryBoxInner") ?? null;
+    }
+
+    function calcUsageCost(usage, prices) {
+      const promptTokens = usage?.prompt_tokens || 0;
+      const completionTokens = usage?.completion_tokens || 0;
+      const cost =
+        (promptTokens / 1000) * prices.input + (completionTokens / 1000) * prices.output;
+      return { promptTokens, completionTokens, cost };
+    }
+
+    function emptyCostMeta(model) {
+      return {
+        model: model || "",
+        totalCost: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+      };
+    }
+
+    function addUsageToCostMeta(meta, usage, prices, model) {
+      const part = calcUsageCost(usage, prices);
+      return {
+        model: model || meta.model || "",
+        totalCost: meta.totalCost + part.cost,
+        promptTokens: meta.promptTokens + part.promptTokens,
+        completionTokens: meta.completionTokens + part.completionTokens,
+      };
+    }
+
+    /** UI-only cost line — never included in download/upload markdown. */
+    function updateSummaryCostDisplay(box) {
+      const inner = getSummaryBoxInner(box);
+      if (!inner) return;
+      const meta = box._summarizerState?.costMeta;
+      let el = inner.querySelector("#summaryBoxCost");
+      if (!meta) {
+        el?.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "summaryBoxCost";
+        const actions = inner.querySelector("#summaryActions");
+        if (actions) inner.insertBefore(el, actions);
+        else inner.appendChild(el);
+      }
+      const tokens = meta.promptTokens + meta.completionTokens;
+      el.textContent =
+        `💰 Koszt ≈ $${meta.totalCost.toFixed(6)}` +
+        ` · tokeny: ${tokens} (in ${meta.promptTokens} / out ${meta.completionTokens})` +
+        (meta.model ? ` · ${meta.model}` : "");
     }
 
     /** Polish markdown with original-article link footer. */
@@ -946,39 +1069,25 @@
       const userContent = buildRefineUserContent(instruction, state.articleText, state.summaryPl);
 
       try {
-        const res = await fetch("https://api.openai.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            temperature: 0.2,
-            messages: [
-              { role: "system", content: "You are a careful editor. Follow instructions exactly." },
-              { role: "user", content: userContent },
-            ],
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          const msg = data?.error?.message || res.statusText || "Request failed";
-          throw new Error(msg);
-        }
-        const updated = (data?.choices?.[0]?.message?.content || "").trim();
-        if (!updated) {
-          throw new Error("Pusta odpowiedź modelu.");
-        }
-        state.summaryPl = updated;
-        const usage = data?.usage || { prompt_tokens: 0, completion_tokens: 0 };
-        const cost =
-          (usage.prompt_tokens / 1000) * prices.input + (usage.completion_tokens / 1000) * prices.output;
-        console.log(
-          `✏️ Refine: input=${usage.prompt_tokens}, output=${usage.completion_tokens}, cost=$${cost.toFixed(6)}`
+        const { content: updated, usage } = await callOpenAiChat(
+          apiKey,
+          model,
+          [
+            { role: "system", content: "You are a careful editor. Follow instructions exactly." },
+            { role: "user", content: userContent },
+          ],
+          "Refine"
         );
+        state.summaryPl = updated;
+        const part = calcUsageCost(usage, prices);
+        state.costMeta = addUsageToCostMeta(state.costMeta || emptyCostMeta(model), usage, prices, model);
+        console.log(
+          `✏️ Refine: input=${part.promptTokens}, output=${part.completionTokens}, cost=$${part.cost.toFixed(6)}`
+        );
+        console.log(`💰 Session total ≈ $${state.costMeta.totalCost.toFixed(6)}`);
 
         updateSummaryBodyDisplay(box, state.summaryPl);
+        updateSummaryCostDisplay(box);
       } catch (err) {
         alert("❌ Błąd doprecyzowania: " + err.message);
         console.error(err);
@@ -1299,65 +1408,49 @@
 
       try {
         // === 1️⃣ Streszczenie ===
-        const res1 = await fetch("https://api.openai.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            temperature: 0.2,
-            messages: [
-              { role: "system", content: "You are a helpful assistant." },
-              { role: "user", content: userPrompt },
-            ],
-          }),
-        });
-        const data1 = await res1.json();
-        const summary = data1?.choices?.[0]?.message?.content || "No summary received.";
-        const usage1 = data1?.usage || { prompt_tokens: 0, completion_tokens: 0 };
+        const step1 = await callOpenAiChat(
+          apiKey,
+          model,
+          [
+            { role: "system", content: "You are a helpful assistant." },
+            { role: "user", content: userPrompt },
+          ],
+          "Summary"
+        );
+        const summary = step1.content;
+        const usage1 = step1.usage;
         const prices = MODEL_PRICING[model];
-        const cost1 =
-          (usage1.prompt_tokens / 1000) * prices.input +
-          (usage1.completion_tokens / 1000) * prices.output;
+        const part1 = calcUsageCost(usage1, prices);
 
         console.log(
-          `🤖 Summary: input=${usage1.prompt_tokens}, output=${usage1.completion_tokens}, cost=$${cost1.toFixed(6)}`
+          `🤖 Summary: input=${part1.promptTokens}, output=${part1.completionTokens}, cost=$${part1.cost.toFixed(6)}`
         );
 
         // === 2️⃣ Tłumaczenie ===
         clickedBtn.textContent = "Translating...";
-        const res2 = await fetch("https://api.openai.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            temperature: 0.2,
-            messages: [
-              { role: "system", content: "You are a professional translator." },
-              {
-                role: "user",
-                content: `Translate the following Markdown text into natural, fluent Polish. Keep formatting and structure:\n\n${summary}`,
-              },
-            ],
-          }),
-        });
-        const data2 = await res2.json();
-        const translated = data2?.choices?.[0]?.message?.content || "No translation received.";
-        const usage2 = data2?.usage || { prompt_tokens: 0, completion_tokens: 0 };
-        const cost2 =
-          (usage2.prompt_tokens / 1000) * prices.input +
-          (usage2.completion_tokens / 1000) * prices.output;
-        const totalCost = cost1 + cost2;
+        const step2 = await callOpenAiChat(
+          apiKey,
+          model,
+          [
+            { role: "system", content: "You are a professional translator." },
+            {
+              role: "user",
+              content: `Translate the following Markdown text into natural, fluent Polish. Keep formatting and structure:\n\n${summary}`,
+            },
+          ],
+          "Translation"
+        );
+        const translated = step2.content;
+        const usage2 = step2.usage;
+        const part2 = calcUsageCost(usage2, prices);
+        let costMeta = emptyCostMeta(model);
+        costMeta = addUsageToCostMeta(costMeta, usage1, prices, model);
+        costMeta = addUsageToCostMeta(costMeta, usage2, prices, model);
 
         console.log(
-          `🈯 Translation: input=${usage2.prompt_tokens}, output=${usage2.completion_tokens}, cost=$${cost2.toFixed(6)}`
+          `🈯 Translation: input=${part2.promptTokens}, output=${part2.completionTokens}, cost=$${part2.cost.toFixed(6)}`
         );
-        console.log(`💰 Total cost ≈ $${totalCost.toFixed(6)}`);
+        console.log(`💰 Total cost ≈ $${costMeta.totalCost.toFixed(6)}`);
 
         // 📦 Wyświetl tłumaczenie
         const box = ensureSummaryBox();
@@ -1369,10 +1462,12 @@
           articleUrl,
           articleTitle,
           articleTitleOriginal,
+          costMeta,
         };
         const inner = getSummaryBoxInner(box);
         inner.replaceChildren();
         updateSummaryBodyDisplay(box, translated);
+        updateSummaryCostDisplay(box);
         attachSummaryExportButtons(inner, box);
       } catch (err) {
         alert("❌ Błąd: " + err.message);
