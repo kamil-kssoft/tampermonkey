@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Medium Summarizer PRO (Stylowy panel + PL translation)
 // @namespace    https://openai.com/
-// @version      4.3.2
+// @version      4.4.0
 // @description  Summarize articles on any site; compact icon panel expands on hover. Polish translation, token/cost tracking, Dropbox upload.
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -265,28 +265,37 @@
 
     // 💰 Ceny (USD / 1K tokenów) — Standard, short context
     // https://developers.openai.com/api/docs/pricing
+    // Jedno źródło modeli na dziś; #modelSelect zostaje pod przyszłe inne providery / modele.
+    const DEFAULT_MODEL = "gpt-6-luna";
     const MODEL_PRICING = {
-      "gpt-4o-mini": { input: 0.00015, output: 0.0006 }, // $0.15 / $0.60 per 1M
-      "gpt-5-nano": { input: 0.00005, output: 0.0004 }, // $0.05 / $0.40 per 1M
-      "gpt-5.6-luna": { input: 0.0002, output: 0.0012 }, // $0.20 / $1.20 per 1M
+      [DEFAULT_MODEL]: { input: 0.0001, output: 0.0005 }, // $0.10 / $0.50 per 1M
     };
+    const LEGACY_MODEL_IDS = new Set(["gpt-4o-mini", "gpt-5-nano", "gpt-5.6-luna"]);
     const MODEL_STORAGE_KEY = "summarizerPro_model_v1";
 
     function getStoredModel() {
       const stored = String(GM_getValue(MODEL_STORAGE_KEY, "") || "").trim();
-      return stored in MODEL_PRICING ? stored : Object.keys(MODEL_PRICING)[0];
+      if (stored in MODEL_PRICING) return stored;
+      const model = DEFAULT_MODEL;
+      if (stored !== model) GM_setValue(MODEL_STORAGE_KEY, model);
+      if (stored && !LEGACY_MODEL_IDS.has(stored)) {
+        console.info(`${LOG_PREFIX} unknown stored model "${stored}" → ${model}`);
+      }
+      return model;
     }
 
-    /** GPT-5* reasoning models: no custom temperature; need completion budget for content. */
+    /** GPT-5* / GPT-6* reasoning models: no custom temperature; need completion budget for content. */
     function isReasoningChatModel(model) {
-      return /^gpt-5/i.test(String(model || ""));
+      return /^gpt-[56]/i.test(String(model || ""));
     }
 
     function buildChatCompletionBody(model, messages) {
       const body = { model, messages };
       if (isReasoningChatModel(model)) {
         // temperature ≠ 1 is rejected; reasoning can consume the whole budget → empty content
-        body.reasoning_effort = String(model).startsWith("gpt-5.6") ? "none" : "minimal";
+        const id = String(model);
+        body.reasoning_effort =
+          id.startsWith("gpt-6") || id.startsWith("gpt-5.6") ? "none" : "minimal";
         body.max_completion_tokens = 16_384;
       } else {
         body.temperature = 0.2;
@@ -410,6 +419,7 @@
             line-height: 1.2;
         }
         #modelSelect {
+            display: none; /* single model; kept for future provider/model picker */
             border: 1px solid #cbd5e0;
             border-radius: 6px;
             padding: 4px 5px;
@@ -749,7 +759,8 @@
         <button type="button" id="summaryPanelFab" title="Summarizer — naciśnij lub najedź myszką" aria-label="Otwórz panel Summarizer">🤖</button>
         <div id="summaryPanelBody">
             <div id="summaryTitle">🤖 Summarizer</div>
-            <select id="modelSelect">
+            <!-- modelSelect: ukryty; w przyszłości multi-provider / multi-model -->
+            <select id="modelSelect" aria-hidden="true" tabindex="-1">
                 ${Object.keys(MODEL_PRICING)
                   .map((m) => `<option value="${m}">${m}</option>`)
                   .join("")}
