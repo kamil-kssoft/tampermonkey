@@ -361,8 +361,8 @@
             transition: width 0.28s ease, height 0.28s ease, border-radius 0.28s ease,
                 padding 0.28s ease, box-shadow 0.25s ease, align-items 0.2s ease;
         }
-        #summaryPanel:hover,
-        #summaryPanel:focus-within,
+        #summaryPanel.summaryPanel--desktop:not(.summaryPanel--dragging):hover,
+        #summaryPanel.summaryPanel--desktop:not(.summaryPanel--dragging):focus-within,
         #summaryPanel.summaryPanel--expanded {
             width: min(240px, calc(100vw - 24px));
             height: auto;
@@ -385,6 +385,7 @@
             font-size: 22px;
             line-height: 1;
             cursor: pointer;
+            touch-action: none;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -400,13 +401,11 @@
             width: 100%;
             min-width: 0;
         }
-        #summaryPanel:hover #summaryPanelFab,
-        #summaryPanel:focus-within #summaryPanelFab,
-        #summaryPanel.summaryPanel--expanded #summaryPanelFab {
+        #summaryPanel:not(.summaryPanel--desktop).summaryPanel--expanded #summaryPanelFab {
             display: none;
         }
-        #summaryPanel:hover #summaryPanelBody,
-        #summaryPanel:focus-within #summaryPanelBody,
+        #summaryPanel.summaryPanel--desktop:not(.summaryPanel--dragging):hover #summaryPanelBody,
+        #summaryPanel.summaryPanel--desktop:not(.summaryPanel--dragging):focus-within #summaryPanelBody,
         #summaryPanel.summaryPanel--expanded #summaryPanelBody {
             display: flex;
         }
@@ -780,8 +779,70 @@
     console.info(`${LOG_PREFIX} panel mounted (#summaryPanel bottom-right).`);
 
     const fab = panel.querySelector("#summaryPanelFab");
+    const pointerMode = window.matchMedia("(hover: hover) and (pointer: fine)");
+    function updatePointerMode() {
+      panel.classList.toggle("summaryPanel--desktop", pointerMode.matches);
+      panel.classList.remove("summaryPanel--expanded");
+    }
+    updatePointerMode();
+    pointerMode.addEventListener("change", updatePointerMode);
+
+    let moduleHidden = false;
+    let drag = null;
+    let suppressClick = false;
+    fab.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || drag) return;
+      const rect = fab.getBoundingClientRect();
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: rect.left, top: rect.top, width: rect.width, height: rect.height, moved: false };
+      fab.setPointerCapture(e.pointerId);
+    });
+    fab.addEventListener("pointermove", (e) => {
+      if (!drag || drag.id !== e.pointerId) return;
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      panel.classList.add("summaryPanel--dragging");
+      panel.classList.remove("summaryPanel--expanded");
+      panel.style.left = `${drag.left + dx}px`;
+      panel.style.top = `${drag.top + dy}px`;
+      panel.style.right = "auto";
+      panel.style.bottom = "auto";
+    });
+    function endDrag(e) {
+      if (!drag || drag.id !== e.pointerId) return;
+      if (drag.moved) {
+        suppressClick = e.type === "pointerup";
+        if (suppressClick) setTimeout(() => { suppressClick = false; }, 0);
+        const x = e.clientX;
+        const y = e.clientY;
+        if (e.type === "pointerup" && (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight)) {
+          moduleHidden = true;
+          panel.style.display = "none";
+          const box = document.getElementById("summaryBox");
+          if (box) box.style.display = "none";
+        } else {
+          const left = Math.max(0, Math.min(window.innerWidth - drag.width, drag.left + x - drag.x));
+          const top = Math.max(0, Math.min(window.innerHeight - drag.height, drag.top + y - drag.y));
+          // Anchor to the nearest edges so the expanded panel grows into the viewport.
+          panel.style.left = left < window.innerWidth / 2 ? `${left}px` : "auto";
+          panel.style.right = left < window.innerWidth / 2 ? "auto" : `${window.innerWidth - left - drag.width}px`;
+          panel.style.top = top < window.innerHeight / 2 ? `${top}px` : "auto";
+          panel.style.bottom = top < window.innerHeight / 2 ? "auto" : `${window.innerHeight - top - drag.height}px`;
+        }
+      }
+      drag = null;
+      panel.classList.remove("summaryPanel--dragging");
+    }
+    fab.addEventListener("pointerup", endDrag);
+    fab.addEventListener("pointercancel", endDrag);
     fab.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (suppressClick) {
+        suppressClick = false;
+        e.preventDefault();
+        return;
+      }
       panel.classList.toggle("summaryPanel--expanded");
     });
     document.addEventListener(
@@ -836,6 +897,7 @@
       if (box) return box;
       box = document.createElement("div");
       box.id = "summaryBox";
+      if (moduleHidden) box.style.display = "none";
       box.innerHTML = `
         <div id="summaryBoxToolbar">
           <button type="button" id="summaryBoxToggle" title="Zwiń panel">◀</button>
